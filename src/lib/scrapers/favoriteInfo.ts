@@ -1,6 +1,11 @@
 import * as cheerio from "cheerio";
 import type { AnimeResult } from "@/types/anime";
-import { fetchMALPage, getMALCard } from "@/lib/scrapers/scraper";
+import {
+  fetchMALPage,
+  getMALCard,
+  isMalApiConfigured,
+  searchMalApi,
+} from "@/lib/scrapers/scraper";
 import { searchFromAnimeAV1, searchFromOtakusTV } from "@/lib/scrapers/search";
 import { MIN_SCORE, normalizeKey, titleMatch } from "@/lib/titles";
 import { SOURCE_ENABLED } from "@/types/sourceVars";
@@ -132,10 +137,13 @@ export async function findMALId(title: string): Promise<number | null> {
 
   for (const query of searchQueries(title)) {
     try {
-      const html = await fetchMALPage(malSearchUrl(query));
+      // Con la API oficial (MAL_CLIENT_ID) también se comparan los títulos alternativos
+      const candidates = isMalApiConfigured()
+        ? await searchMalApi(query)
+        : parseMALSearch(await fetchMALPage(malSearchUrl(query)));
       consulted = true;
 
-      const id = pickBestMALCandidate(parseMALSearch(html), title);
+      const id = pickBestMALCandidate(candidates, title);
       if (id) return id;
     } catch (err) {
       lastError = err;

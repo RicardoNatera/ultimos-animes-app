@@ -1,5 +1,7 @@
 import axios from "axios";
 import { parseRelativeEs } from "@/lib/relativeTime";
+import { nodeToDetails, nodeToListItem } from "@/lib/malApiMap";
+import { createMalApi } from "@/lib/malApiService";
 import * as cheerio from 'cheerio';
 import { ScrapedAnime } from "@/types/anime";
 import { formatInTimeZone } from "date-fns-tz";
@@ -267,12 +269,13 @@ function sleep(ms: number) {
 export async function fetchMALPage<T = string>(
   url: string,
   timeout = 10000,
-  retries = 2
+  retries = 2,
+  headers: Record<string, string> = getDefaultScraperHeaders()
 ): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
       const response = await axios.get<T>(url, {
-        headers: getDefaultScraperHeaders(),
+        headers,
         timeout,
       });
 
@@ -751,6 +754,55 @@ function getFirstBroadcastDate(
 
   return formatInTimeZone(utcDate, "America/Caracas", "yyyy-MM-dd");
 }
+
+// ---------------------------------------------------------------------------
+// API oficial de My Anime List
+//
+// La web de MAL bloquea (403) las peticiones desde servidores como Vercel, así
+// que cuando hay un MAL_CLIENT_ID se usa su API oficial (hecha para apps).
+// Sin esa variable se sigue leyendo la web, que funciona en local.
+// ---------------------------------------------------------------------------
+
+const MAL_API_BASE = "https://api.myanimelist.net/v2";
+
+function malClientId(): string | null {
+  return process.env.MAL_CLIENT_ID?.trim() || null;
+}
+
+export function isMalApiConfigured(): boolean {
+  return malClientId() !== null;
+}
+
+async function malApiGet(
+  path: string,
+  params: Record<string, string | number>
+): Promise<unknown> {
+  const clientId = malClientId();
+  if (!clientId) throw new Error("Falta la variable de entorno MAL_CLIENT_ID");
+
+  const query = new URLSearchParams(
+    Object.entries(params).map(([key, value]) => [key, String(value)])
+  ).toString();
+
+  return fetchMALPage<unknown>(`${MAL_API_BASE}${path}?${query}`, 10000, 2, {
+    "X-MAL-CLIENT-ID": clientId,
+    Accept: "application/json",
+  });
+}
+
+const malApi = createMalApi({ getJson: malApiGet });
+
+/** Candidatos de MAL para un título (con títulos alternativos), usando la API oficial. */
+export async function searchMalApi(query: string) {
+  return malApi.search(query);
+}
+
+/** Los datos de un anime: de la API oficial si está configurada, o de la web de MAL. */
+async function fetchDetails(malId: number): Promise<MALAnimeDetails> {
+  if (isMalApiConfigured()) return nodeToDetails(await malApi.getAnimeNode(malId));
+  return fetchMALAnimeDetails(malId);
+}
+
 type ScheduleListItem = {
   malId: number;
   title: string;
@@ -771,18 +823,24 @@ export async function getScheduleList(): Promise<ScheduleListItem[]> {
   // Si ya hay una petición en curso, todos esperan la misma
   if (!listInFlight) {
     listInFlight = (async () => {
-      const html = await fetchMALScheduleHTML();
+            let animes: ScheduleListItem[];
 
-      const animes = parseMALSchedule(html).map(
-        ({ malId, title, image, day }) => ({
+      if (isMalApiConfigured()) {
+        animes = (await malApi.getAiringNodes())
+          .map(nodeToListItem)
+          .filter((item): item is ScheduleListItem => item !== null);
+      } else {
+        const html = await fetchMALScheduleHTML();
+
+        animes = parseMALSchedule(html).map(({ malId, title, image, day }) => ({
           malId,
           title,
           image,
           day:
             DAY_TRANSLATION[day.charAt(0).toUpperCase() + day.slice(1)] ??
             "Desconocida",
-        })
-      );
+        }));
+      }
 
       // No cacheamos una lista vacía (MAL pudo cambiar o fallar)
       if (animes.length > 0) {
@@ -811,7 +869,7 @@ export async function isScheduledAnime(malId: number): Promise<boolean> {
  * Devuelve null si hay que descartarlo.
  */
 export async function getScheduleItem(malId: number) {
-  const details = await fetchMALAnimeDetails(malId);
+  const details = await fetchDetails(malId);
 
   if (details.rating === "G - All Ages" || details.rating === "PG - Children") {
     return null;
@@ -843,7 +901,7 @@ export async function getScheduleItem(malId: number) {
  * para animes terminados, películas o sin horario de emisión.
  */
 export async function getMALCard(malId: number) {
-  const details = await fetchMALAnimeDetails(malId);
+  const details = await fetchDetails(malId);
 
   const parsed = details.broadcast
     ? getLocalBroadcastDay(details.broadcast, "Desconocida")
