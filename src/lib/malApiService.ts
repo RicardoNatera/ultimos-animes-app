@@ -9,15 +9,22 @@ import {
 
 type GetJson = (path: string, params: Record<string, string | number>) => Promise<unknown>;
 
-const AIRING_TTL_MS = 60 * 60 * 1000; // 1 hora
-const PAGE_LIMIT = 500;
-const MAX_PAGES = 3;
+const AIRING_TTL_MS = 60 * 60 * 1000; 
+const PAGE_LIMIT = 100;
+const MAX_PAGES = 10;
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
   !!v && typeof v === "object" && !Array.isArray(v);
 
 const isNode = (v: unknown): v is MalApiNode =>
   isObject(v) && typeof v.id === "number" && typeof v.title === "string";
+
+/** La API indica si hay más páginas con paging.next (vacío en la última). */
+const hasNextPage = (json: unknown): boolean =>
+  isObject(json) &&
+  isObject(json.paging) &&
+  typeof json.paging.next === "string" &&
+  json.paging.next.length > 0;
 
 /** La API envuelve cada anime así: { data: [ { node: {...} } ] } */
 function nodesOf(json: unknown): MalApiNode[] {
@@ -45,17 +52,22 @@ export function createMalApi({
 
   async function fetchSeason(year: number, season: string): Promise<MalApiNode[]> {
     const nodes: MalApiNode[] = [];
+    let offset = 0;
 
     for (let page = 0; page < MAX_PAGES; page++) {
       const json = await getJson(`/anime/season/${year}/${season}`, {
         limit: PAGE_LIMIT,
-        offset: page * PAGE_LIMIT,
+        offset,
         fields: MAL_API_FIELDS,
       });
 
       const batch = nodesOf(json);
       nodes.push(...batch);
-      if (batch.length < PAGE_LIMIT) break;
+
+      // Se sigue mientras la API diga que hay más: no se deduce del tamaño de la
+      // página, porque puede devolver menos de lo pedido
+      if (!hasNextPage(json) || batch.length === 0) break;
+      offset += batch.length;
     }
 
     return nodes;
